@@ -55,6 +55,25 @@ export function github(env, fetcher = fetch) {
       fail('wrong_target','GitHub returned a different repository or pull request.');
     return {root,pull,issue,current,repo,pr};
   }
+  async function issueTarget({repo,issue:number}) {
+    if(!p.unrestricted&&!p.repos.has(repo)) fail('repo_denied','Repository is not in the allowlist.');
+    const root='/repos/'+repo, path=root+'/issues/'+number;
+    const current=await api(path);
+    if(current.number!==number||!current.id||current.pull_request||
+      current.repository_url?.toLowerCase()!==(API+root).toLowerCase())
+      fail('wrong_target','GitHub did not return the specified independent Issue.');
+    return {root,path,current};
+  }
+  function guardIssue(t, expected) {
+    if(t.current.state!=='open'||t.current.locked) fail('issue_unavailable','Issue is closed or locked.');
+    if(t.current.updated_at!==expected) fail('issue_changed','Issue changed. Read it again before writing.');
+  }
+  async function issueComment(t,id) {
+    const x=await api(t.root+'/issues/comments/'+id);
+    if(x.id!==id||x.issue_url?.toLowerCase()!==(API+t.path).toLowerCase())
+      fail('wrong_target','Comment is not part of the specified Issue.');
+    return x;
+  }
   function guard(t, head) {
     if(t.current.state!=='open'||t.current.merged) fail('pr_closed','Pull request is not open.');
     if(t.current.head?.sha!==head) fail('head_changed','PR head changed. Read it again before writing.');
@@ -93,6 +112,12 @@ export function github(env, fetcher = fetch) {
       return {actor,allowed_repos:p.unrestricted ? ['*'] : [...p.repos],receipts_ready,write_enabled:receipts_ready};
     }
     await identity();
+    if(a.issue!==undefined) {
+      const t=await issueTarget(a);
+      if(name==='github_get_issue') return {...pick(t.current,['id','node_id','number','html_url','title','body','state','locked','created_at','updated_at']),user:who(t.current.user)};
+      const comments=await api(t.path+'/comments'+q(a.page));
+      return {items:comments.map(item),next_page:comments.length===20?a.page+1:null};
+    }
     const t=await target(a);
     if(name==='github_get_pr') return prView(t.current);
     if(name==='github_list_pr_files') {
@@ -118,6 +143,27 @@ export function github(env, fetcher = fetch) {
     fail('tool_unknown','Unknown read operation.');
   }, async prepare(name,a) {
     await identity();
+    if(a.issue!==undefined) {
+      const t=await issueTarget(a);
+      guardIssue(t,a.expected_updated_at);
+      const parent=a.comment_id===undefined?null:await issueComment(t,a.comment_id);
+      const body=parent?`[Reply to comment](https://github.com/${a.repo}/issues/${a.issue}#issuecomment-${parent.id})\n\n${a.body}`:a.body;
+      return async()=>{
+        if(parent) {
+          const freshParent=await issueComment(t,parent.id);
+          if(freshParent.updated_at!==parent.updated_at||freshParent.body!==parent.body)
+            fail('body_changed','Parent comment changed before the write.');
+        }
+        const fresh=await issueTarget(a);
+        guardIssue(fresh,a.expected_updated_at);
+        if(fresh.current.id!==t.current.id) fail('wrong_target','Issue identity changed before the write.');
+        const x=await api(t.path+'/comments','POST',{body},true);
+        if(!Number.isSafeInteger(x?.id)||x.id<1||x.user?.id!==p.actor||x.body!==body||
+          x.issue_url?.toLowerCase()!==(API+t.path).toLowerCase())
+          throw new Failure('github_response','GitHub Issue comment receipt did not match the expected target, body or actor.',{uncertain:true});
+        return {...item(x),...(parent?{reply_to_comment_id:parent.id}:{})};
+      };
+    }
     const t=await target(a);
     guard(t,a.head_sha);
     let action;

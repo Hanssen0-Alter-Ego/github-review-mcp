@@ -17,6 +17,9 @@ function fixture() {
   }};
   const mock={head:H,state:'open',actor:1,owner:1,commentOwner:1,commentUrl:origin+paths.issue,timeout:false,failStatus:0,pr_reads:0,calls:[]};
   const pr=()=>({id:199,node_id:'PR_test',number:9,state:mock.state,head:{sha:mock.head},base:{sha:'b'.repeat(40),ref:'main',repo:{full_name:'team/project'}},title:'test',body:'previous',user:{id:mock.owner},updated_at:'2026-11-25T12:01:02Z'});
+  const issuePath=root+'/issues/10', revision='2026-11-25T12:01:02Z';
+  const issue=()=>({id:220,number:10,title:'Issue',state:mock.issueState??'open',locked:!!mock.issueLocked,updated_at:mock.issueRevision??revision,repository_url:origin+(mock.issueRepo??root),...(mock.issueIsPr?{pull_request:{}}:{})});
+  const issueComment=(data={})=>({id:456,issue_url:origin+issuePath,html_url:'https://github.com/team/project/issues/10#issuecomment-456',body:'parent',updated_at:revision,user:{id:1,login:'bot'},...data});
   const c=(data={})=>({id:123,node_id:'IC_test',html_url:'https://github.com/team/project/pull/9#issuecomment-123',body:'previous',user:{login:'bot',id:mock.commentOwner},...data});
   const worker=handler(async (u,init)=>{
     assert.equal(new URL(u).origin,origin);
@@ -27,6 +30,16 @@ function fixture() {
     if(p==='/user'&&mock.redirect)return new Response(null,{status:302,headers:{Location:'https://elsewhere.invalid/'}});
     if(p==='/user')return Response.json({id:mock.actor,login:'bot'});
     if(p===paths.pull&&m==='GET'){mock.pr_reads++;if(mock.advanceAt===mock.pr_reads)mock.head='c'.repeat(40);return Response.json(pr())}
+    if(p===issuePath&&m==='GET'){
+      mock.issueReads=(mock.issueReads??0)+1;
+      if(mock.issueAdvanceAt===mock.issueReads)mock.issueRevision='2026-11-25T12:01:03Z';
+      return Response.json(issue());
+    }
+    if(p===issuePath+'/comments?per_page=20&page=1'&&m==='GET')return Response.json([issueComment()]);
+    if(p===root+'/issues/comments/456'&&m==='GET'){
+      mock.parentReads=(mock.parentReads??0)+1;
+      return Response.json(issueComment({issue_url:mock.wrongParent?origin+paths.issue:origin+issuePath,body:mock.changeParent&&mock.parentReads>1?'edited':'parent'}));
+    }
     if(p===root+'/issues/comments/123'&&m==='GET')return Response.json(c({issue_url:mock.commentUrl}));
     if(p===root+'/pulls/comments/123'&&m==='GET')return Response.json(c({pull_request_url:origin+paths.pull}));
     if(p===root+'/pulls/comments/124'&&m==='GET')return Response.json(c({id:124,in_reply_to_id:123,pull_request_url:origin+paths.pull}));
@@ -39,6 +52,7 @@ function fixture() {
     if(m==='GET')throw new Error('Unrecognized GET '+p);
     if(mock.timeout)throw new TypeError('timeout');
     if(mock.failStatus)return new Response('redacted',{status:mock.failStatus,headers:{'x-github-request-id':'req-mock'}});
+    if(p===issuePath+'/comments'&&m==='POST')return Response.json(issueComment({id:457,html_url:'https://github.com/team/project/issues/10#issuecomment-457',body:b.body,user:{id:mock.wrongReceiptActor?2:1}}));
     if(p===paths.pull&&m==='PATCH')return Response.json({...pr(),...b});
     if(p===paths.pull+'/reviews')return Response.json(c({commit_id:b.commit_id,state:'COMMENTED',body:b.body}));
     return Response.json(c({body:b.body}));
@@ -57,7 +71,8 @@ test('real MCP SDK client initializes and lists tools over HTTP',async()=>{
     fetch:(url,init)=>f.worker(new Request(url,init),f.env),
   }));
   const ts=(await c.listTools()).tools;
-  assert.equal(ts.length,15);
+  assert.equal(ts.length,19);
+  assert.ok(ts.some(t=>t.name==='github_reply_issue_comment'&&!t.annotations.readOnlyHint));
   const got=await c.callTool({name:'github_status',arguments:{}});
   assert.equal(got.structuredContent.actor.id,1);
   assert.equal(got.structuredContent.receipts_ready,true);
@@ -186,4 +201,51 @@ test('GitHub redirect is rejected rather than followed',async()=>{
   assert.equal(result.code,'github_http');
   assert.equal(result.github_status,302);
   assert.deepEqual(f.mock.calls.map(x=>x.p),['/user']);
+});
+
+const iw={repo:'Team/Project',issue:10,expected_updated_at:'2026-11-25T12:01:02Z',request_id:'xyz-issue-1'};
+test('independent Issue metadata, posting, linked reply and durable replay',async()=>{
+  const f=fixture(), target={repo:iw.repo,issue:iw.issue};
+  const i=await f.rpc('github_get_issue',target);
+  assert.equal(i.number,10);assert.equal(i.updated_at,iw.expected_updated_at);
+  const list=await f.rpc('github_list_issue_comments',target);
+  assert.equal(list.items[0].id,456);assert.equal(list.next_page,null);
+  const args={...iw,body:'Reply text',comment_id:456};
+  await Promise.all([f.rpc('github_reply_issue_comment',args),f.rpc('github_reply_issue_comment',args)]);
+  f.mock.issueState='closed';
+  const replay=await f.rpc('github_reply_issue_comment',args);
+  assert.equal(replay.status,'succeeded');assert.equal(replay.result.reply_to_comment_id,456);
+  assert.equal(replay.result.body,undefined);
+  const receipt=await f.rpc('github_write_receipt',{request_id:iw.request_id});
+  assert.equal(receipt.issue,10);assert.equal(receipt.pr,undefined);assert.equal(receipt.expected_updated_at,iw.expected_updated_at);
+  assert.equal((await f.rpc('github_create_issue_comment',{...iw,body:'Other'})).code,'request_id_conflict');
+  assert.deepEqual(f.mutations(),[{p:root+'/issues/10/comments',m:'POST',b:{body:'[Reply to comment](https://github.com/team/project/issues/10#issuecomment-456)\n\nReply text'}}]);
+  const g=fixture();
+  assert.equal((await g.rpc('github_create_issue_comment',{...iw,body:'Direct comment'})).status,'succeeded');
+  assert.equal(g.mutations()[0].b.body,'Direct comment');
+});
+test('Issue writes reject mismatched context, stale versions and locked or closed targets',async()=>{
+  for(const [patch,args,code] of [
+    [{issueIsPr:true},{},'wrong_target'],[{issueRepo:'/repos/other/project'},{},'wrong_target'],
+    [{issueState:'closed'},{},'issue_unavailable'],[{issueLocked:true},{},'issue_unavailable'],
+    [{},{expected_updated_at:'2026-11-25T12:00:00Z'},'issue_changed'],
+    [{issueAdvanceAt:2},{},'issue_changed'],[{wrongParent:true},{},'wrong_target'],
+    [{changeParent:true},{},'body_changed'],[{actor:999},{},'wrong_actor'],
+    [{},{repo:'other/project'},'repo_denied'],
+  ]){
+    const f=fixture();Object.assign(f.mock,patch);
+    assert.equal((await f.rpc('github_reply_issue_comment',{...iw,comment_id:456,body:'Reply',...args})).code,code);
+    assert.equal(f.mutations().length,0);
+  }
+});
+test('Issue denial and mismatched write receipt are not resent',async()=>{
+  for(const [patch,status] of [[{failStatus:403},'rejected'],[{timeout:true},'unknown'],[{wrongReceiptActor:true},'unknown']]){
+    const f=fixture();Object.assign(f.mock,patch);
+    const a={...iw,body:'Issue comment'};
+    const first=await f.rpc('github_create_issue_comment',a);
+    assert.equal(first.status,status);
+    if(patch.failStatus)assert.equal(first.github_status,403);
+    assert.equal((await f.rpc('github_create_issue_comment',a)).status,status);
+    assert.equal(f.mutations().length,1);
+  }
 });

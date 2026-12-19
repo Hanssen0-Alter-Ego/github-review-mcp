@@ -13,7 +13,7 @@ export async function receipt(db,id,actor) {
 }
 function render(x) {
   const stuck=x.state==='pending'&&Date.now()-x.created_ms>180000;
-  return {request_id:x.request_id,status:stuck?'unknown':x.state,operation:x.operation,repo:x.repo,pr:x.pr,head_sha:x.head_sha,created_at:new Date(x.created_ms).toISOString(),...(x.result_json?JSON.parse(x.result_json):{}),...(stuck?{message:'Check GitHub before any further write. This request will not be sent again.'}:{})};
+  return {request_id:x.request_id,status:stuck?'unknown':x.state,operation:x.operation,repo:x.repo,...(x.operation==='github_create_issue_comment'||x.operation==='github_reply_issue_comment'?{issue:x.pr,expected_updated_at:x.head_sha}:{pr:x.pr,head_sha:x.head_sha}),created_at:new Date(x.created_ms).toISOString(),...(x.result_json?JSON.parse(x.result_json):{}),...(stuck?{message:'Check GitHub before any further write. This request will not be sent again.'}:{})};
 }
 export async function mutate(db,actor,name,a,prepare) {
   if(!db)fail('configuration','D1 receipt DB is required; no write was attempted.');
@@ -23,7 +23,8 @@ export async function mutate(db,actor,name,a,prepare) {
   if(initial)return same(initial);
   // Remote reads and authorization checks happen before taking the durable claim.
   const run=await prepare();
-  const claim=await db.prepare('INSERT OR IGNORE INTO write_receipts (request_id, actor_id, fingerprint, state, operation, repo, pr, head_sha, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(a.request_id,actor,hash,'pending',name,a.repo,a.pr,a.head_sha,Date.now()).run();
+  // The legacy columns store the item number and expected revision for both target types.
+  const claim=await db.prepare('INSERT OR IGNORE INTO write_receipts (request_id, actor_id, fingerprint, state, operation, repo, pr, head_sha, created_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(a.request_id,actor,hash,'pending',name,a.repo,a.pr??a.issue,a.head_sha??a.expected_updated_at,Date.now()).run();
   if(claim.meta.changes!==1) {
     const previous=await get(db,a.request_id);
     if(!previous)fail('receipt_unavailable','Claim not visible yet. Check the same receipt later.');
